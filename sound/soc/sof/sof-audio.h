@@ -376,6 +376,7 @@ struct snd_sof_pcm {
 	bool setup_done[2]; /* the setup of the SOF PCM device is done */
 	bool pending_stop[2]; /* only used if (!pcm_ops->platform_stop_during_hw_free) */
 	bool compr_started[2]; /* compress stream has been started */
+	bool compr_error[2]; /* processing error reported on compress stream */
 	/* FE dai_link with ignore_suspend set by sof_pcm_suspend_prepare() */
 	struct snd_soc_dai_link *ignore_suspend_link;
 
