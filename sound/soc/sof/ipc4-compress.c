@@ -47,14 +47,6 @@ sof_ipc4_compr_get_swidget(struct snd_sof_pcm *spcm, int dir)
 	return NULL;
 }
 
-static struct sof_ipc4_process *
-sof_ipc4_compr_get_module(struct snd_sof_pcm *spcm, int dir)
-{
-	struct snd_sof_widget *swidget = sof_ipc4_compr_get_swidget(spcm, dir);
-
-	return swidget ? swidget->private : NULL;
-}
-
 static u32 sof_ipc4_compr_calc_min_fragment_size(struct snd_sof_pcm_stream *sps)
 {
 	u32 host_buffer_estimate;
@@ -163,6 +155,14 @@ static int sof_ipc4_compr_stream_free(struct snd_sof_dev *sdev,
 		err = ret;
 	}
 
+	/* Restore the topology module of the widget for the next stream */
+	if (spcm->stream[dir].list) {
+		struct snd_sof_widget *swidget = sof_ipc4_compr_get_swidget(spcm, dir);
+
+		if (swidget && swidget->num_compr_codecs && !swidget->use_count)
+			sof_ipc4_compr_widget_reset_module(sdev, swidget);
+	}
+
 	return err;
 }
 
@@ -208,6 +208,103 @@ struct sof_ipc4_codec_info_data {
 	u32 items[];
 } __packed __aligned(4);
 
+/* probe_state of struct snd_sof_compr_codec */
+enum {
+	SOF_IPC4_COMPR_CODEC_NOT_PROBED,
+	SOF_IPC4_COMPR_CODEC_AVAILABLE,
+	SOF_IPC4_COMPR_CODEC_UNAVAILABLE,
+};
+
+/* The codec is reported as supported by the booted firmware */
+static bool sof_ipc4_compr_codec_in_fw_info(struct snd_sof_dev *sdev, u32 codec_id,
+					    int dir)
+{
+	struct sof_ipc4_fw_data *ipc4_data = sdev->private;
+	struct sof_ipc4_codec_info_data *codec_info = ipc4_data->codec_info;
+	int i;
+
+	if (!codec_info)
+		return false;
+
+	for (i = 0; i < codec_info->count; i++) {
+		int _dir = SOF_IPC4_CODEC_INFO_GET_DIR(codec_info->items[i]);
+		int _id = SOF_IPC4_CODEC_INFO_GET_ID(codec_info->items[i]);
+
+		if (_dir == dir && codec_id == _id)
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * Find the compress decoder/encoder widget of the PCM in the pipeline of the
+ * host widget, it can be used before the widget list of the stream is set up.
+ */
+static struct snd_sof_widget *
+sof_ipc4_compr_find_codec_swidget(struct snd_sof_dev *sdev,
+				  struct snd_sof_pcm *spcm, int dir)
+{
+	int id = dir ? snd_soc_dapm_encoder : snd_soc_dapm_decoder;
+	struct snd_sof_widget *host_swidget, *swidget;
+
+	host_swidget = snd_sof_find_swidget_by_comp_id(sdev, spcm->stream[dir].comp_id);
+	if (!host_swidget || !host_swidget->spipe)
+		return NULL;
+
+	list_for_each_entry(swidget, &sdev->widget_list, list) {
+		if (swidget->id == id && swidget->spipe == host_swidget->spipe)
+			return swidget;
+	}
+
+	return NULL;
+}
+
+/*
+ * A codec of the codec map is available if
+ * - its module is the widget's own module (not a placeholder): the firmware
+ *   reports the codec
+ * - its module is identified by UUID: the module is loaded or the library
+ *   containing it is installed (the result is cached)
+ */
+static bool sof_ipc4_compr_codec_available(struct snd_sof_dev *sdev,
+					   struct snd_sof_widget *swidget,
+					   struct snd_sof_compr_codec *codec, int dir)
+{
+	if (guid_is_null(&codec->uuid)) {
+		if (sof_ipc4_compr_widget_has_placeholder_module(swidget))
+			return false;
+
+		return sof_ipc4_compr_codec_in_fw_info(sdev, codec->id, dir);
+	}
+
+	if (codec->probe_state == SOF_IPC4_COMPR_CODEC_NOT_PROBED) {
+		if (sof_ipc4_module_available(sdev, &codec->uuid))
+			codec->probe_state = SOF_IPC4_COMPR_CODEC_AVAILABLE;
+		else
+			codec->probe_state = SOF_IPC4_COMPR_CODEC_UNAVAILABLE;
+
+		dev_dbg(sdev->dev, "%s: codec %u (%pUL) is %savailable\n",
+			swidget->widget->name, codec->id, &codec->uuid,
+			codec->probe_state == SOF_IPC4_COMPR_CODEC_AVAILABLE ? "" : "not ");
+	}
+
+	return codec->probe_state == SOF_IPC4_COMPR_CODEC_AVAILABLE;
+}
+
+static struct snd_sof_compr_codec *
+sof_ipc4_compr_widget_find_codec(struct snd_sof_widget *swidget, u32 codec_id)
+{
+	int i;
+
+	for (i = 0; i < swidget->num_compr_codecs; i++) {
+		if (swidget->compr_codecs[i].id == codec_id)
+			return &swidget->compr_codecs[i];
+	}
+
+	return NULL;
+}
+
 static int sof_ipc4_compr_get_caps(struct snd_soc_component *component,
 				   struct snd_compr_stream *cstream,
 				   struct snd_compr_caps *caps)
@@ -217,6 +314,7 @@ static int sof_ipc4_compr_get_caps(struct snd_soc_component *component,
 	struct sof_ipc4_fw_data *ipc4_data = sdev->private;
 	struct sof_ipc4_codec_info_data *codec_info = ipc4_data->codec_info;
 	int dir = cstream->direction;
+	struct snd_sof_widget *swidget;
 	u64 max_buffer_size;
 	u64 max_fragments;
 	struct snd_sof_pcm *spcm;
@@ -226,28 +324,47 @@ static int sof_ipc4_compr_get_caps(struct snd_soc_component *component,
 	if (!spcm)
 		return -EINVAL;
 
-	/* No compress support available in booted firmware */
-	if (!codec_info || !codec_info->count) {
+	swidget = sof_ipc4_compr_find_codec_swidget(sdev, spcm, dir);
+	if (swidget && swidget->num_compr_codecs) {
+		/* The codecs of the PCM are listed by the codec map */
+		for (i = 0; i < swidget->num_compr_codecs; i++) {
+			struct snd_sof_compr_codec *codec = &swidget->compr_codecs[i];
+
+			if (!sof_ipc4_compr_codec_available(sdev, swidget, codec, dir))
+				continue;
+
+			if (caps->num_codecs < ARRAY_SIZE(caps->codecs)) {
+				spcm_dbg(spcm, dir, "codec#%d: %u\n",
+					 caps->num_codecs, codec->id);
+				caps->codecs[caps->num_codecs++] = codec->id;
+			} else {
+				spcm_dbg(spcm, dir, "codec#%d: %u ignored\n",
+					 caps->num_codecs, codec->id);
+			}
+		}
+	} else if (codec_info) {
+		for (i = 0; i < codec_info->count; i++) {
+			int _dir = SOF_IPC4_CODEC_INFO_GET_DIR(codec_info->items[i]);
+
+			if (_dir == dir) {
+				int id = SOF_IPC4_CODEC_INFO_GET_ID(codec_info->items[i]);
+
+				if (caps->num_codecs < ARRAY_SIZE(caps->codecs)) {
+					spcm_dbg(spcm, dir, "codec#%d: %d\n",
+						 caps->num_codecs, id);
+					caps->codecs[caps->num_codecs++] = id;
+				} else {
+					spcm_dbg(spcm, dir, "codec#%d: %d ignored\n",
+						 caps->num_codecs, id);
+				}
+			}
+		}
+	}
+
+	if (!caps->num_codecs) {
 		spcm_err(spcm, dir,
 			 "Compress is not supported (no codecs available)\n");
 		return -EINVAL;
-	}
-
-	for (i = 0; i < codec_info->count; i++) {
-		int _dir = SOF_IPC4_CODEC_INFO_GET_DIR(codec_info->items[i]);
-
-		if (_dir == dir) {
-			int id = SOF_IPC4_CODEC_INFO_GET_ID(codec_info->items[i]);
-
-			if (caps->num_codecs < ARRAY_SIZE(caps->codecs)) {
-				spcm_dbg(spcm, dir, "codec#%d: %d\n",
-					 caps->num_codecs, id);
-				caps->codecs[caps->num_codecs++] = id;
-			} else {
-				spcm_dbg(spcm, dir, "codec#%d: %d ignored\n",
-					 caps->num_codecs, id);
-			}
-		}
 	}
 
 	caps->direction = dir;
@@ -332,25 +449,21 @@ static int sof_ipc4_compr_alloc_pages(struct device *dev,
 }
 
 static bool
-sof_ipc4_compr_codec_supported(struct snd_sof_dev *sdev, int codec_id, int dir)
+sof_ipc4_compr_codec_supported(struct snd_sof_dev *sdev, struct snd_sof_pcm *spcm,
+			       u32 codec_id, int dir)
 {
-	struct sof_ipc4_fw_data *ipc4_data = sdev->private;
-	struct sof_ipc4_codec_info_data *codec_info = ipc4_data->codec_info;
-	int i;
+	struct snd_sof_widget *swidget;
+	struct snd_sof_compr_codec *codec;
 
-	/* No compress support available in booted firmware */
-	if (!codec_info || !codec_info->count)
+	swidget = sof_ipc4_compr_find_codec_swidget(sdev, spcm, dir);
+	if (!swidget || !swidget->num_compr_codecs)
+		return sof_ipc4_compr_codec_in_fw_info(sdev, codec_id, dir);
+
+	codec = sof_ipc4_compr_widget_find_codec(swidget, codec_id);
+	if (!codec)
 		return false;
 
-	for (i = 0; i < codec_info->count; i++) {
-		int _dir = SOF_IPC4_CODEC_INFO_GET_DIR(codec_info->items[i]);
-		int _id = SOF_IPC4_CODEC_INFO_GET_ID(codec_info->items[i]);
-
-		if (_dir == dir && codec_id == _id)
-			return true;
-	}
-
-	return false;
+	return sof_ipc4_compr_codec_available(sdev, swidget, codec, dir);
 }
 
 static int sof_ipc4_compr_set_params(struct snd_soc_component *component,
@@ -365,6 +478,7 @@ static int sof_ipc4_compr_set_params(struct snd_soc_component *component,
 	struct sof_ipc4_timestamp_info *time_info;
 	struct snd_compr_params *compr_params;
 	struct snd_sof_widget *host_swidget;
+	struct snd_sof_widget *swidget;
 	struct sof_ipc4_process *process;
 	struct snd_pcm_hw_params p = {0};
 	struct snd_interval *interval;
@@ -384,7 +498,7 @@ static int sof_ipc4_compr_set_params(struct snd_soc_component *component,
 		return -ENODEV;
 	}
 
-	if (!sof_ipc4_compr_codec_supported(sdev, params->codec.id, dir)) {
+	if (!sof_ipc4_compr_codec_supported(sdev, spcm, params->codec.id, dir)) {
 		spcm_err(spcm, dir, "Unsupported codec id: %u\n", params->codec.id);
 		return -EINVAL;
 	}
@@ -476,16 +590,39 @@ static int sof_ipc4_compr_set_params(struct snd_soc_component *component,
 		goto free_pages;
 	}
 
+	/*
+	 * Make sure that the DSP is booted up, which might not be the
+	 * case if the on-demand DSP boot is used
+	 */
+	ret = snd_sof_boot_dsp_firmware(sdev);
+	if (ret)
+		goto free_pages;
+
+	/*
+	 * Select the module for the codec (loading its library if needed)
+	 * before the widgets are prepared
+	 */
+	swidget = sof_ipc4_compr_find_codec_swidget(sdev, spcm, dir);
+	if (swidget && swidget->num_compr_codecs) {
+		struct snd_sof_compr_codec *codec;
+
+		codec = sof_ipc4_compr_widget_find_codec(swidget, params->codec.id);
+		ret = sof_ipc4_compr_widget_select_module(sdev, swidget, codec);
+		if (ret)
+			goto reset_module;
+	}
+
 	/* set up the list of DAPM widgets if not already done */
 	if (!spcm->stream[dir].list) {
 		ret = sof_pcm_setup_connected_widgets(sdev, rtd, spcm, &p,
 						      platform_params, dir);
 		if (ret < 0)
-			goto free_pages;
+			goto reset_module;
 	}
 
-	process = sof_ipc4_compr_get_module(spcm, dir);
-	if (!process) {
+	process = swidget ? swidget->private : NULL;
+	if (!process || swidget != sof_ipc4_compr_get_swidget(spcm, dir)) {
+		spcm_err(spcm, dir, "compress module not found in the path\n");
 		ret = -EINVAL;
 		goto free_list;
 	}
@@ -501,14 +638,6 @@ static int sof_ipc4_compr_set_params(struct snd_soc_component *component,
 
 	process->init_ext_module_data = compr_data;
 	process->init_ext_module_size = sizeof(*compr_data);
-
-	/*
-	 * Make sure that the DSP is booted up, which might not be the
-	 * case if the on-demand DSP boot is used
-	 */
-	ret = snd_sof_boot_dsp_firmware(sdev);
-	if (ret)
-		goto clear_init_ext;
 
 	/* set the host DMA ID */
 	if (tplg_ops && tplg_ops->host_config)
@@ -544,6 +673,10 @@ clear_init_ext:
 
 free_list:
 	sof_widget_list_unprepare(sdev, spcm, dir);
+
+reset_module:
+	if (swidget && swidget->num_compr_codecs)
+		sof_ipc4_compr_widget_reset_module(sdev, swidget);
 
 free_pages:
 	snd_compr_free_pages(cstream);

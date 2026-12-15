@@ -1227,6 +1227,87 @@ static int sof_get_token_value(u32 token_id, struct snd_sof_tuple *tuples, int n
 	return -EINVAL;
 }
 
+/* Maximum number of codec map entries, matches the size of snd_compr_caps.codecs */
+#define SOF_COMPR_CODECS_MAX	32
+
+static const struct sof_topology_token compr_codec_num_tokens[] = {
+	{SOF_TKN_COMP_NUM_COMPR_CODECS, SND_SOC_TPLG_TUPLE_TYPE_WORD, get_token_u32,
+		offsetof(struct snd_sof_widget, num_compr_codecs)},
+};
+
+/*
+ * The word and the UUID tokens of a codec map entry are in separate vendor
+ * arrays, parse them as separate sets to have one array per entry.
+ */
+static const struct sof_topology_token compr_codec_word_tokens[] = {
+	{SOF_TKN_COMPR_CODEC_ID, SND_SOC_TPLG_TUPLE_TYPE_WORD, get_token_u32,
+		offsetof(struct snd_sof_compr_codec, id)},
+	{SOF_TKN_COMPR_CODEC_HEAP_BYTES, SND_SOC_TPLG_TUPLE_TYPE_WORD, get_token_u32,
+		offsetof(struct snd_sof_compr_codec, heap_bytes)},
+	{SOF_TKN_COMPR_CODEC_STACK_BYTES, SND_SOC_TPLG_TUPLE_TYPE_WORD, get_token_u32,
+		offsetof(struct snd_sof_compr_codec, stack_bytes)},
+};
+
+static const struct sof_topology_token compr_codec_uuid_tokens[] = {
+	{SOF_TKN_COMPR_CODEC_UUID, SND_SOC_TPLG_TUPLE_TYPE_UUID, get_token_uuid,
+		offsetof(struct snd_sof_compr_codec, uuid)},
+};
+
+static int sof_widget_parse_compr_codecs(struct snd_soc_component *scomp,
+					 struct snd_sof_widget *swidget,
+					 struct snd_soc_tplg_dapm_widget *tw)
+{
+	struct snd_soc_tplg_private *private = &tw->priv;
+	struct snd_sof_compr_codec *codecs;
+	int ret, i;
+
+	ret = sof_parse_tokens(scomp, swidget, compr_codec_num_tokens,
+			       ARRAY_SIZE(compr_codec_num_tokens), private->array,
+			       le32_to_cpu(private->size));
+	if (ret < 0)
+		return ret;
+
+	if (!swidget->num_compr_codecs)
+		return 0;
+
+	if (swidget->num_compr_codecs > SOF_COMPR_CODECS_MAX) {
+		dev_err(scomp->dev, "Too many codecs (%u) for %s\n",
+			swidget->num_compr_codecs, swidget->widget->name);
+		swidget->num_compr_codecs = 0;
+		return -EINVAL;
+	}
+
+	codecs = kcalloc(swidget->num_compr_codecs, sizeof(*codecs), GFP_KERNEL);
+	if (!codecs) {
+		swidget->num_compr_codecs = 0;
+		return -ENOMEM;
+	}
+
+	ret = sof_parse_token_sets(scomp, codecs, compr_codec_word_tokens,
+				   ARRAY_SIZE(compr_codec_word_tokens), private->array,
+				   le32_to_cpu(private->size), swidget->num_compr_codecs,
+				   sizeof(*codecs));
+	if (!ret)
+		ret = sof_parse_token_sets(scomp, codecs, compr_codec_uuid_tokens,
+					   ARRAY_SIZE(compr_codec_uuid_tokens),
+					   private->array, le32_to_cpu(private->size),
+					   swidget->num_compr_codecs, sizeof(*codecs));
+	if (ret < 0) {
+		kfree(codecs);
+		swidget->num_compr_codecs = 0;
+		return ret;
+	}
+
+	for (i = 0; i < swidget->num_compr_codecs; i++)
+		dev_dbg(scomp->dev, "%s: codec#%d: id %u, uuid %pUL, heap %u, stack %u\n",
+			swidget->widget->name, i, codecs[i].id, &codecs[i].uuid,
+			codecs[i].heap_bytes, codecs[i].stack_bytes);
+
+	swidget->compr_codecs = codecs;
+
+	return 0;
+}
+
 static int sof_widget_parse_tokens(struct snd_soc_component *scomp, struct snd_sof_widget *swidget,
 				   struct snd_soc_tplg_dapm_widget *tw,
 				   enum sof_tokens *object_token_list, int count)
@@ -1558,6 +1639,11 @@ static int sof_widget_ready(struct snd_soc_component *scomp, int index,
 			break;
 		}
 		ret = sof_widget_parse_tokens(scomp, swidget, tw, token_list, token_list_size);
+		if (!ret && w->id != snd_soc_dapm_effect) {
+			ret = sof_widget_parse_compr_codecs(scomp, swidget, tw);
+			if (ret < 0)
+				kfree(swidget->tuples);
+		}
 		break;
 	case snd_soc_dapm_pga:
 		if (!le32_to_cpu(tw->num_kcontrols)) {
@@ -1648,6 +1734,7 @@ static int sof_widget_ready(struct snd_soc_component *scomp, int index,
 free:
 	kfree(swidget->private);
 	kfree(swidget->tuples);
+	kfree(swidget->compr_codecs);
 widget_free:
 	sof_free_pin_binding(swidget, SOF_PIN_TYPE_INPUT);
 	sof_free_pin_binding(swidget, SOF_PIN_TYPE_OUTPUT);
@@ -1758,6 +1845,7 @@ out:
 	sof_free_pin_binding(swidget, SOF_PIN_TYPE_OUTPUT);
 
 	kfree(swidget->tuples);
+	kfree(swidget->compr_codecs);
 
 	/* remove and free swidget object */
 	list_del(&swidget->list);

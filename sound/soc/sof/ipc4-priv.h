@@ -49,6 +49,8 @@ struct sof_ipc4_fw_module {
  *	are not supported
  * @num_modules : Number of FW modules in the library
  * @modules: Array of FW modules
+ * @on_demand: The library has been loaded on demand and it can be unloaded
+ *	       when it is not used
  */
 struct sof_ipc4_fw_library {
 	struct sof_firmware sof_fw;
@@ -56,6 +58,7 @@ struct sof_ipc4_fw_library {
 	u32 id;
 	int num_modules;
 	struct sof_ipc4_fw_module *modules;
+	bool on_demand;
 };
 
 struct snd_ipc4_nhlt {
@@ -154,6 +157,9 @@ int sof_ipc4_mtrace_update_pos(struct snd_sof_dev *sdev, int core);
 int sof_ipc4_complete_split_release(struct snd_sof_dev *sdev);
 int sof_ipc4_query_fw_configuration(struct snd_sof_dev *sdev);
 int sof_ipc4_reload_fw_libraries(struct snd_sof_dev *sdev);
+bool sof_ipc4_module_available(struct snd_sof_dev *sdev, const guid_t *uuid);
+struct sof_ipc4_fw_module *sof_ipc4_load_module_on_demand(struct snd_sof_dev *sdev,
+							  const guid_t *uuid);
 struct sof_ipc4_fw_module *sof_ipc4_find_module_by_uuid(struct snd_sof_dev *sdev,
 							const guid_t *uuid);
 

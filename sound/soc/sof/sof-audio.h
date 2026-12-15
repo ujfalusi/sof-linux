@@ -445,6 +445,22 @@ struct snd_sof_dai_link {
 	struct snd_soc_tplg_hw_config hw_configs[] __counted_by(num_hw_configs);
 };
 
+/**
+ * struct snd_sof_compr_codec - codec map entry of a compress widget
+ * @id: codec ID (SND_AUDIOCODEC_*)
+ * @heap_bytes: heap requirement for the codec, 0: use the widget's requirement
+ * @stack_bytes: stack requirement for the codec, 0: use the widget's requirement
+ * @uuid: UUID of the module handling the codec, null: the widget's module
+ * @probe_state: availability of the codec, used by the IPC specific code
+ */
+struct snd_sof_compr_codec {
+	u32 id;
+	u32 heap_bytes;
+	u32 stack_bytes;
+	guid_t uuid;
+	int probe_state;
+};
+
 /* ASoC SOF DAPM widget */
 struct snd_sof_widget {
 	struct snd_soc_component *scomp;
@@ -500,6 +516,10 @@ struct snd_sof_widget {
 
 	int num_tuples;
 	struct snd_sof_tuple *tuples;
+
+	/* Codec map of compress decoder/encoder widgets */
+	u32 num_compr_codecs;
+	struct snd_sof_compr_codec *compr_codecs;
 
 	/*
 	 * The allowed range for num_input/output_pins is [0, SOF_WIDGET_MAX_NUM_PINS].
