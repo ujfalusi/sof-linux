@@ -113,6 +113,8 @@
 #define SOF_TKN_COMP_DOMAIN_ID			419
 #define SOF_TKN_COMP_STACK_BYTES_REQUIREMENT	420
 #define SOF_TKN_COMP_HEAP_BYTES_REQUIREMENT	421
+/* Number of entries in the codec map of compress decoder/encoder widgets */
+#define SOF_TKN_COMP_NUM_COMPR_CODECS		422
 
 /* SSP */
 #define SOF_TKN_INTEL_SSP_CLKS_CONTROL		500
@@ -232,5 +234,16 @@
 /* ACP SDW */
 #define SOF_TKN_AMD_ACP_SDW_RATE		2100
 #define SOF_TKN_AMD_ACP_SDW_CH			2101
+
+/*
+ * Codec map entries of compress decoder/encoder widgets, one set of tokens
+ * per codec. The module with the UUID handles the codec (all zero UUID: the
+ * module of the widget). Non zero heap/stack bytes override the requirement
+ * of the widget for the codec.
+ */
+#define SOF_TKN_COMPR_CODEC_ID			2200
+#define SOF_TKN_COMPR_CODEC_UUID		2201
+#define SOF_TKN_COMPR_CODEC_HEAP_BYTES		2202
+#define SOF_TKN_COMPR_CODEC_STACK_BYTES		2203
 
 #endif

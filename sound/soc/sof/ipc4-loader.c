@@ -366,6 +366,23 @@ int sof_ipc4_complete_split_release(struct snd_sof_dev *sdev)
 	return 0;
 }
 
+/* Find the first unused library ID, unloaded libraries leave gaps */
+static int sof_ipc4_get_free_lib_id(struct snd_sof_dev *sdev)
+{
+	struct sof_ipc4_fw_data *ipc4_data = sdev->private;
+	u32 lib_id;
+
+	for (lib_id = 1; lib_id < ipc4_data->max_libs_count; lib_id++) {
+		if (!xa_load(&ipc4_data->fw_lib_xa, lib_id))
+			return lib_id;
+	}
+
+	dev_err(sdev->dev, "Maximum allowed number of libraries reached (%u)\n",
+		ipc4_data->max_libs_count);
+
+	return -ENOSPC;
+}
+
 static int sof_ipc4_load_library_by_uuid(struct snd_sof_dev *sdev,
 					 unsigned long lib_id, const guid_t *uuid)
 {
@@ -408,31 +425,199 @@ struct sof_ipc4_fw_module *sof_ipc4_find_module_by_uuid(struct snd_sof_dev *sdev
 		}
 	}
 
-	/*
-	 * Do not attempt to load external library in case the maximum number of
-	 * firmware libraries have been already loaded
-	 */
-	if ((lib_id + 1) == ipc4_data->max_libs_count) {
-		dev_err(sdev->dev,
-			"%s: Maximum allowed number of libraries reached (%u)\n",
-			__func__, ipc4_data->max_libs_count);
-		return NULL;
-	}
-
 	/* The module cannot be found, try to load it as a library */
-	ret = sof_ipc4_load_library_by_uuid(sdev, lib_id + 1, uuid);
+	ret = sof_ipc4_get_free_lib_id(sdev);
+	if (ret < 0)
+		return NULL;
+
+	lib_id = ret;
+	ret = sof_ipc4_load_library_by_uuid(sdev, lib_id, uuid);
 	if (ret)
 		return NULL;
 
 	/* Look for the module in the newly loaded library, it should be available now */
-	xa_for_each_start(&ipc4_data->fw_lib_xa, lib_id, fw_lib, lib_id) {
+	fw_lib = xa_load(&ipc4_data->fw_lib_xa, lib_id);
+	for (i = 0; fw_lib && i < fw_lib->num_modules; i++) {
+		if (guid_equal(uuid, &fw_lib->modules[i].man4_module_entry.uuid))
+			return &fw_lib->modules[i];
+	}
+
+	return NULL;
+}
+
+/* The library is used if any of its modules is selected for a widget */
+static bool sof_ipc4_fw_library_in_use(struct snd_sof_dev *sdev,
+				       struct sof_ipc4_fw_library *fw_lib)
+{
+	struct snd_sof_widget *swidget;
+	int i;
+
+	for (i = 0; i < fw_lib->num_modules; i++) {
+		if (!ida_is_empty(&fw_lib->modules[i].m_ida))
+			return true;
+	}
+
+	list_for_each_entry(swidget, &sdev->widget_list, list) {
+		struct sof_ipc4_fw_module *fw_module = swidget->module_info;
+
+		if (fw_module >= fw_lib->modules &&
+		    fw_module < fw_lib->modules + fw_lib->num_modules)
+			return true;
+	}
+
+	return false;
+}
+
+static int sof_ipc4_unload_library(struct snd_sof_dev *sdev,
+				   struct sof_ipc4_fw_library *fw_lib)
+{
+	struct sof_ipc4_fw_data *ipc4_data = sdev->private;
+	const struct sof_ipc_ops *iops = sdev->ipc->ops;
+	struct sof_ipc4_msg msg = {{ 0 }};
+	u32 lib_id = fw_lib->id;
+	int ret, i;
+
+	msg.primary = SOF_IPC4_MSG_TARGET(SOF_IPC4_MODULE_MSG);
+	msg.primary |= SOF_IPC4_MSG_DIR(SOF_IPC4_MSG_REQUEST);
+	msg.primary |= SOF_IPC4_MOD_ID(SOF_IPC4_MOD_INIT_BASEFW_MOD_ID);
+	msg.primary |= SOF_IPC4_MOD_INSTANCE(SOF_IPC4_MOD_INIT_BASEFW_INSTANCE_ID);
+	msg.extension = SOF_IPC4_MOD_EXT_MSG_PARAM_ID(SOF_IPC4_FW_PARAM_SOF_LIBRARY_UNLOAD);
+	msg.data_size = sizeof(lib_id);
+	msg.data_ptr = &lib_id;
+
+	ret = iops->set_get_data(sdev, &msg, msg.data_size, true);
+	if (ret) {
+		dev_err(sdev->dev, "Failed to unload library %u: %d\n", lib_id, ret);
+		return ret;
+	}
+
+	dev_dbg(sdev->dev, "Library %u unloaded\n", lib_id);
+
+	xa_erase(&ipc4_data->fw_lib_xa, lib_id);
+
+	for (i = 0; i < fw_lib->num_modules; i++)
+		ida_destroy(&fw_lib->modules[i].m_ida);
+
+	release_firmware(fw_lib->sof_fw.fw);
+	devm_kfree(sdev->dev, fw_lib->modules);
+	devm_kfree(sdev->dev, fw_lib);
+
+	return 0;
+}
+
+/* Unload the libraries loaded on demand which are not in use */
+static void sof_ipc4_unload_idle_libraries(struct snd_sof_dev *sdev)
+{
+	struct sof_ipc4_fw_data *ipc4_data = sdev->private;
+	struct sof_ipc4_fw_library *fw_lib;
+	unsigned long lib_id;
+
+	xa_for_each(&ipc4_data->fw_lib_xa, lib_id, fw_lib) {
+		if (!fw_lib->on_demand || sof_ipc4_fw_library_in_use(sdev, fw_lib))
+			continue;
+
+		sof_ipc4_unload_library(sdev, fw_lib);
+	}
+}
+
+/**
+ * sof_ipc4_load_module_on_demand - find a module, load its library if needed
+ * @sdev: SOF device
+ * @uuid: UUID of the module
+ *
+ * If the library containing the module needs to be loaded, the libraries
+ * loaded on demand which are not in use are unloaded first to free up memory
+ * in the DSP. The library is marked to be loaded on demand, it is unloaded
+ * when an other library needs to be loaded on demand and it is not in use.
+ * The DSP must be booted.
+ */
+struct sof_ipc4_fw_module *sof_ipc4_load_module_on_demand(struct snd_sof_dev *sdev,
+							  const guid_t *uuid)
+{
+	struct sof_ipc4_fw_data *ipc4_data = sdev->private;
+	struct sof_ipc4_fw_library *fw_lib;
+	unsigned long lib_id;
+	int ret, i;
+
+	if (guid_is_null(uuid))
+		return NULL;
+
+	xa_for_each(&ipc4_data->fw_lib_xa, lib_id, fw_lib) {
 		for (i = 0; i < fw_lib->num_modules; i++) {
 			if (guid_equal(uuid, &fw_lib->modules[i].man4_module_entry.uuid))
 				return &fw_lib->modules[i];
 		}
 	}
 
+	sof_ipc4_unload_idle_libraries(sdev);
+
+	ret = sof_ipc4_get_free_lib_id(sdev);
+	if (ret < 0)
+		return NULL;
+
+	lib_id = ret;
+	ret = sof_ipc4_load_library_by_uuid(sdev, lib_id, uuid);
+	if (ret)
+		return NULL;
+
+	fw_lib = xa_load(&ipc4_data->fw_lib_xa, lib_id);
+	if (!fw_lib)
+		return NULL;
+
+	fw_lib->on_demand = true;
+
+	for (i = 0; i < fw_lib->num_modules; i++) {
+		if (guid_equal(uuid, &fw_lib->modules[i].man4_module_entry.uuid))
+			return &fw_lib->modules[i];
+	}
+
 	return NULL;
+}
+
+/**
+ * sof_ipc4_module_available - check if a module is available
+ * @sdev: SOF device
+ * @uuid: UUID of the module
+ *
+ * The module is available if it is in a loaded library or if the library file
+ * for the UUID is present. The library is not loaded and the DSP is not
+ * accessed.
+ */
+bool sof_ipc4_module_available(struct snd_sof_dev *sdev, const guid_t *uuid)
+{
+	struct sof_ipc4_fw_data *ipc4_data = sdev->private;
+	struct sof_ipc4_fw_library *fw_lib;
+	const struct firmware *fw;
+	const char *lib_filename;
+	unsigned long lib_id;
+	int i, ret;
+
+	if (guid_is_null(uuid))
+		return false;
+
+	xa_for_each(&ipc4_data->fw_lib_xa, lib_id, fw_lib) {
+		for (i = 0; i < fw_lib->num_modules; i++) {
+			if (guid_equal(uuid, &fw_lib->modules[i].man4_module_entry.uuid))
+				return true;
+		}
+	}
+
+	if (!ipc4_data->load_library || !sdev->pdata->fw_lib_prefix)
+		return false;
+
+	lib_filename = kasprintf(GFP_KERNEL, "%s/%pUL.bin",
+				 sdev->pdata->fw_lib_prefix, uuid);
+	if (!lib_filename)
+		return false;
+
+	ret = firmware_request_nowarn(&fw, lib_filename, sdev->dev);
+	kfree(lib_filename);
+	if (ret)
+		return false;
+
+	release_firmware(fw);
+
+	return true;
 }
 
 static int sof_ipc4_validate_firmware(struct snd_sof_dev *sdev)

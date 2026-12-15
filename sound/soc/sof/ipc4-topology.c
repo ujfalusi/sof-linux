@@ -652,17 +652,10 @@ static int sof_ipc4_widget_set_module_info(struct snd_sof_widget *swidget)
 	return -EINVAL;
 }
 
-static int sof_ipc4_widget_setup_msg(struct snd_sof_widget *swidget, struct sof_ipc4_msg *msg)
+static void sof_ipc4_widget_init_msg(struct snd_sof_widget *swidget, struct sof_ipc4_msg *msg)
 {
-	struct sof_ipc4_fw_module *fw_module;
+	struct sof_ipc4_fw_module *fw_module = swidget->module_info;
 	uint32_t type;
-	int ret;
-
-	ret = sof_ipc4_widget_set_module_info(swidget);
-	if (ret)
-		return ret;
-
-	fw_module = swidget->module_info;
 
 	msg->primary = fw_module->man4_module_entry.id;
 	msg->primary |= SOF_IPC4_MSG_TYPE_SET(SOF_IPC4_MOD_INIT_INSTANCE);
@@ -683,6 +676,17 @@ static int sof_ipc4_widget_setup_msg(struct snd_sof_widget *swidget, struct sof_
 		break;
 	}
 	msg->extension |= SOF_IPC4_MOD_EXT_DOMAIN(type);
+}
+
+static int sof_ipc4_widget_setup_msg(struct snd_sof_widget *swidget, struct sof_ipc4_msg *msg)
+{
+	int ret;
+
+	ret = sof_ipc4_widget_set_module_info(swidget);
+	if (ret)
+		return ret;
+
+	sof_ipc4_widget_init_msg(swidget, msg);
 
 	return 0;
 }
@@ -700,6 +704,7 @@ static void sof_ipc4_widget_update_kcontrol_module_id(struct snd_sof_widget *swi
 			struct sof_ipc4_control_data *cdata = scontrol->ipc_control_data;
 			struct sof_ipc4_msg *msg = &cdata->msg;
 
+			msg->primary &= ~SOF_IPC4_MOD_ID_MASK;
 			msg->primary |= fw_module->man4_module_entry.id;
 		}
 	}
@@ -1594,16 +1599,96 @@ static void sof_ipc4_process_check_pin_formats(struct snd_sof_widget *swidget,
 	}
 }
 
+/* UUID of the base firmware module */
+static const guid_t sof_ipc4_basefw_uuid =
+	GUID_INIT(0x0e398c32, 0x5ade, 0xba4b, 0x93, 0xb1, 0xc5, 0x04, 0x32, 0x28, 0x0e, 0xe4);
+
+/**
+ * sof_ipc4_compr_widget_has_placeholder_module - check for placeholder module
+ * @swidget: compress decoder/encoder widget
+ *
+ * A compress widget with a codec map can use the base firmware UUID as a
+ * placeholder, which is always available, the module of the widget is
+ * selected by the codec of the stream from the codec map.
+ */
+bool sof_ipc4_compr_widget_has_placeholder_module(struct snd_sof_widget *swidget)
+{
+	return swidget->num_compr_codecs &&
+	       guid_equal(&swidget->uuid, &sof_ipc4_basefw_uuid);
+}
+
+/*
+ * Set up the module specific parts of a process widget for the module in
+ * swidget->module_info
+ */
+static int sof_ipc4_process_bind_module(struct snd_sof_widget *swidget)
+{
+	struct sof_ipc4_fw_module *fw_module = swidget->module_info;
+	struct sof_ipc4_process *process = swidget->private;
+	void *cfg;
+
+	sof_ipc4_widget_init_msg(swidget, &process->msg);
+
+	/* parse process init module payload config type from module info */
+	process->init_config = FIELD_GET(SOF_IPC4_MODULE_INIT_CONFIG_MASK,
+					 fw_module->man4_module_entry.type);
+
+	process->ipc_config_size = sizeof(struct sof_ipc4_base_module_cfg);
+
+	/* allocate memory for base config extension if needed */
+	if (process->init_config == SOF_IPC4_MODULE_INIT_CONFIG_TYPE_BASE_CFG_WITH_EXT) {
+		struct sof_ipc4_base_module_cfg_ext *base_cfg_ext;
+		u32 ext_size = struct_size(base_cfg_ext, pin_formats,
+					   size_add(swidget->num_input_pins,
+						    swidget->num_output_pins));
+
+		base_cfg_ext = kzalloc(ext_size, GFP_KERNEL);
+		if (!base_cfg_ext)
+			return -ENOMEM;
+
+		base_cfg_ext->num_input_pin_fmts = swidget->num_input_pins;
+		base_cfg_ext->num_output_pin_fmts = swidget->num_output_pins;
+		process->base_config_ext = base_cfg_ext;
+		process->base_config_ext_size = ext_size;
+		process->ipc_config_size += ext_size;
+	}
+
+	cfg = kzalloc(process->ipc_config_size, GFP_KERNEL);
+	if (!cfg) {
+		kfree(process->base_config_ext);
+		process->base_config_ext = NULL;
+		process->base_config_ext_size = 0;
+		return -ENOMEM;
+	}
+
+	process->ipc_config_data = cfg;
+
+	sof_ipc4_widget_update_kcontrol_module_id(swidget);
+
+	return 0;
+}
+
+static void sof_ipc4_process_unbind_module(struct snd_sof_widget *swidget)
+{
+	struct sof_ipc4_process *process = swidget->private;
+
+	kfree(process->ipc_config_data);
+	process->ipc_config_data = NULL;
+	process->ipc_config_size = 0;
+	kfree(process->base_config_ext);
+	process->base_config_ext = NULL;
+	process->base_config_ext_size = 0;
+	swidget->module_info = NULL;
+}
+
 /*
  * Add the process modules support. The process modules are defined as snd_soc_dapm_effect modules.
  */
 static int sof_ipc4_widget_setup_comp_process(struct snd_sof_widget *swidget)
 {
 	struct snd_soc_component *scomp = swidget->scomp;
-	struct sof_ipc4_fw_module *fw_module;
 	struct snd_sof_pipeline *spipe = swidget->spipe;
 	struct sof_ipc4_process *process;
-	void *cfg;
 	int ret;
 
 	process = kzalloc_obj(*process);
@@ -1624,60 +1709,145 @@ static int sof_ipc4_widget_setup_comp_process(struct snd_sof_widget *swidget)
 					   process->available_fmt.num_output_formats,
 					   swidget->num_output_pins, true);
 
-	ret = sof_ipc4_widget_setup_msg(swidget, &process->msg);
+	process->tplg_heap_bytes = swidget->heap_bytes;
+	process->tplg_stack_bytes = swidget->stack_bytes;
+
+	/*
+	 * A compress widget with placeholder module uses the module of the
+	 * codec from the codec map, selected when the stream is set up.
+	 */
+	if (sof_ipc4_compr_widget_has_placeholder_module(swidget)) {
+		dev_dbg(scomp->dev, "%s: module is selected by the codec of the stream\n",
+			swidget->widget->name);
+		goto out;
+	}
+
+	ret = sof_ipc4_widget_set_module_info(swidget);
 	if (ret)
 		goto free_available_fmt;
 
-	/* parse process init module payload config type from module info */
-	fw_module = swidget->module_info;
-	process->init_config = FIELD_GET(SOF_IPC4_MODULE_INIT_CONFIG_MASK,
-					 fw_module->man4_module_entry.type);
+	ret = sof_ipc4_process_bind_module(swidget);
+	if (ret)
+		goto free_available_fmt;
 
-	process->ipc_config_size = sizeof(struct sof_ipc4_base_module_cfg);
-
-	/* allocate memory for base config extension if needed */
-	if (process->init_config == SOF_IPC4_MODULE_INIT_CONFIG_TYPE_BASE_CFG_WITH_EXT) {
-		struct sof_ipc4_base_module_cfg_ext *base_cfg_ext;
-		u32 ext_size = struct_size(base_cfg_ext, pin_formats,
-					   size_add(swidget->num_input_pins,
-						    swidget->num_output_pins));
-
-		base_cfg_ext = kzalloc(ext_size, GFP_KERNEL);
-		if (!base_cfg_ext) {
-			ret = -ENOMEM;
-			goto free_available_fmt;
-		}
-
-		base_cfg_ext->num_input_pin_fmts = swidget->num_input_pins;
-		base_cfg_ext->num_output_pin_fmts = swidget->num_output_pins;
-		process->base_config_ext = base_cfg_ext;
-		process->base_config_ext_size = ext_size;
-		process->ipc_config_size += ext_size;
-	}
-
-	cfg = kzalloc(process->ipc_config_size, GFP_KERNEL);
-	if (!cfg) {
-		ret = -ENOMEM;
-		goto free_base_cfg_ext;
-	}
-
-	process->ipc_config_data = cfg;
-
-	sof_ipc4_widget_update_kcontrol_module_id(swidget);
-
+out:
 	/* set pipeline core mask to keep track of the core the module is scheduled to run on */
 	spipe->core_mask |= BIT(swidget->core);
 
 	return 0;
-free_base_cfg_ext:
-	kfree(process->base_config_ext);
-	process->base_config_ext = NULL;
 free_available_fmt:
 	sof_ipc4_free_audio_fmt(&process->available_fmt);
 err:
 	kfree(process);
 	swidget->private = NULL;
 	return ret;
+}
+
+/**
+ * sof_ipc4_compr_widget_select_module - select the module for a compress widget
+ * @sdev: SOF device
+ * @swidget: compress decoder/encoder widget
+ * @codec: codec map entry of the stream's codec, NULL for the widget's module
+ *
+ * Select the module handling the codec of the stream, the library containing
+ * the module is loaded if needed. The heap and stack requirement of the widget
+ * is updated for the codec.
+ * Must be called before the widget is prepared, with the DSP booted.
+ */
+int sof_ipc4_compr_widget_select_module(struct snd_sof_dev *sdev,
+					struct snd_sof_widget *swidget,
+					const struct snd_sof_compr_codec *codec)
+{
+	struct sof_ipc4_process *process = swidget->private;
+	struct sof_ipc4_fw_module *fw_module;
+	const guid_t *uuid = &swidget->uuid;
+	int ret;
+
+	if (codec && !guid_is_null(&codec->uuid))
+		uuid = &codec->uuid;
+	else if (sof_ipc4_compr_widget_has_placeholder_module(swidget))
+		uuid = NULL;
+
+	if (!uuid) {
+		dev_err(sdev->dev, "%s: no module for codec %u\n",
+			swidget->widget->name, codec ? codec->id : 0);
+		return -EINVAL;
+	}
+
+	/* Libraries of the codecs are loaded on demand */
+	if (uuid != &swidget->uuid)
+		fw_module = sof_ipc4_load_module_on_demand(sdev, uuid);
+	else
+		fw_module = sof_ipc4_find_module_by_uuid(sdev, uuid);
+	if (!fw_module) {
+		dev_err(sdev->dev, "%s: failed to find module with UUID %pUL\n",
+			swidget->widget->name, uuid);
+		return -ENODEV;
+	}
+
+	if (fw_module != swidget->module_info) {
+		if (swidget->module_info)
+			sof_ipc4_process_unbind_module(swidget);
+
+		swidget->module_info = fw_module;
+		ret = sof_ipc4_process_bind_module(swidget);
+		if (ret) {
+			swidget->module_info = NULL;
+			return ret;
+		}
+	}
+
+	swidget->heap_bytes = process->tplg_heap_bytes;
+	swidget->stack_bytes = process->tplg_stack_bytes;
+	if (codec && codec->heap_bytes)
+		swidget->heap_bytes = codec->heap_bytes;
+	if (codec && codec->stack_bytes)
+		swidget->stack_bytes = codec->stack_bytes;
+
+	dev_dbg(sdev->dev, "%s: codec %u: module %#x (%pUL), heap %u, stack %u\n",
+		swidget->widget->name, codec ? codec->id : 0,
+		fw_module->man4_module_entry.id, uuid, swidget->heap_bytes,
+		swidget->stack_bytes);
+
+	return 0;
+}
+
+/**
+ * sof_ipc4_compr_widget_reset_module - restore the topology module of a compress widget
+ * @sdev: SOF device
+ * @swidget: compress decoder/encoder widget
+ *
+ * Must be called after the widget has been freed.
+ */
+void sof_ipc4_compr_widget_reset_module(struct snd_sof_dev *sdev,
+					struct snd_sof_widget *swidget)
+{
+	struct sof_ipc4_process *process = swidget->private;
+	struct sof_ipc4_fw_module *fw_module = swidget->module_info;
+
+	swidget->heap_bytes = process->tplg_heap_bytes;
+	swidget->stack_bytes = process->tplg_stack_bytes;
+
+	if (!fw_module)
+		return;
+
+	if (sof_ipc4_compr_widget_has_placeholder_module(swidget)) {
+		sof_ipc4_process_unbind_module(swidget);
+		return;
+	}
+
+	if (guid_equal(&fw_module->man4_module_entry.uuid, &swidget->uuid))
+		return;
+
+	/* The widget's own module has been resolved at topology load */
+	fw_module = sof_ipc4_find_module_by_uuid(sdev, &swidget->uuid);
+	sof_ipc4_process_unbind_module(swidget);
+	if (!fw_module)
+		return;
+
+	swidget->module_info = fw_module;
+	if (sof_ipc4_process_bind_module(swidget))
+		swidget->module_info = NULL;
 }
 
 static void sof_ipc4_widget_free_comp_process(struct snd_sof_widget *swidget)
@@ -3694,6 +3864,13 @@ static int sof_ipc4_prepare_process_module(struct snd_sof_widget *swidget,
 	int output_fmt_index = 0;
 	int input_fmt_index = 0;
 	int ret;
+
+	/* The module of a compress widget is selected by the codec of the stream */
+	if (!swidget->module_info) {
+		dev_err(sdev->dev, "%s: no module selected for the widget\n",
+			swidget->widget->name);
+		return -EINVAL;
+	}
 
 	/* Without a downstream connection or output pin bindings use output pin 0 */
 	if (out_pin < 0)

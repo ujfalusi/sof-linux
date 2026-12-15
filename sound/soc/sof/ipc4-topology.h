@@ -650,6 +650,8 @@ struct sof_ipc4_base_module_cfg_ext {
  * @init_config: Module init config type (SOF_IPC4_MODULE_INIT_CONFIG_TYPE_*)
  * @init_ext_module_data: module_data for init_ext object
  * @init_ext_module_size: size of init_ext_module_data
+ * @tplg_heap_bytes: heap requirement of the widget from topology
+ * @tplg_stack_bytes: stack requirement of the widget from topology
  */
 struct sof_ipc4_process {
 	struct sof_ipc4_base_module_cfg base_config;
@@ -663,9 +665,21 @@ struct sof_ipc4_process {
 	u32 init_config;
 	void *init_ext_module_data;
 	size_t init_ext_module_size;
+	u32 tplg_heap_bytes;
+	u32 tplg_stack_bytes;
 };
 
 bool sof_ipc4_copier_is_single_bitdepth(struct snd_sof_dev *sdev,
 					struct sof_ipc4_pin_format *pin_fmts,
 					u32 pin_fmts_size);
+
+struct snd_sof_compr_codec;
+struct snd_sof_widget;
+
+bool sof_ipc4_compr_widget_has_placeholder_module(struct snd_sof_widget *swidget);
+int sof_ipc4_compr_widget_select_module(struct snd_sof_dev *sdev,
+					struct snd_sof_widget *swidget,
+					const struct snd_sof_compr_codec *codec);
+void sof_ipc4_compr_widget_reset_module(struct snd_sof_dev *sdev,
+					struct snd_sof_widget *swidget);
 #endif
